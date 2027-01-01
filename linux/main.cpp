@@ -10,7 +10,9 @@
 // Build:  g++ -std=c++17 -O2 -Wall -o sandbox sandbox.cpp
 // Usage:  ./sandbox --seccomp --net user --gpu auto -- /bin/sh
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <cstdarg>
 #include <cstddef>
@@ -326,11 +328,11 @@ static void install_seccomp() {
   add(SYS_ptrace);
   add(SYS_bpf);
 
+  // Only the native ABI. The blocked numbers below are NATIVE syscall numbers: a 32-bit (i386) call uses a
+  // different table (i386 ptrace = 26, x86_64 ptrace = 101), so allowing AUDIT_ARCH_I386 here let every
+  // blocked call through via int 0x80. x32 calls (nr | 0x40000000) are refused below for the same reason.
   std::vector<uint32_t> archs;
   archs.push_back(AUDIT_NATIVE);
-#if defined(__x86_64__)
-  archs.push_back(AUDIT_ARCH_I386);  // allow 32-bit compat binaries
-#endif
 
   // Layout:
   //   [0]      LD arch
@@ -352,6 +354,9 @@ static void install_seccomp() {
                          (uint8_t)(load_nr - i - 2), 0));
   f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
   f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
+#if defined(__x86_64__)
+  f.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, (uint8_t)(N + 1), 0));  // x32 -> ERRNO
+#endif
   for (size_t i = 0; i < N; ++i)
     f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, blocked[i],
                          (uint8_t)(ret_errno - load_nr - 2 - i), 0));
@@ -696,8 +701,9 @@ int main(int argc, char** argv) {
 
   // Validate bind sources while errors are still easy to report.
   for (const Bind& b : cfg.binds)
-    if (lstat(b.src.c_str(), &(struct stat){}) != 0) fail("bind source missing: " + b.src);
-  if (!cfg.home.empty() && lstat(cfg.home.c_str(), &(struct stat){}) != 0)
+    { struct stat st; if (lstat(b.src.c_str(), &st) != 0) fail("bind source missing: " + b.src); }
+  struct stat home_st;
+  if (!cfg.home.empty() && lstat(cfg.home.c_str(), &home_st) != 0)
     fail("--home missing: " + cfg.home);
 
   uid_t ouid = getuid();
